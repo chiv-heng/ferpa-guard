@@ -336,6 +336,15 @@ def _split_shell_segments(cmd: str) -> list[str]:
             buf.append("$(")
             i += 2
             continue
+        if c == "$" and nxt == "{" and not subst_depth:
+            # Parameter expansion (`${HOME}/x.csv`): keep it whole. The brace
+            # rule below would otherwise split it into `$ HOME /x.csv` and the
+            # operand could never be resolved to the file the shell opens.
+            close = cmd.find("}", i + 2)
+            if close != -1:
+                buf.append(cmd[i:close + 1])
+                i = close + 1
+                continue
         if subst_depth:
             if c == "(":
                 subst_depth += 1
@@ -549,9 +558,29 @@ _GREP_SCOPE_REASON = (
 )
 
 
+def _expand_home_and_vars(path: str) -> str:
+    """Expand a leading ``~`` and ``$VAR`` / ``${VAR}`` the way the shell would.
+
+    The shell expands these before the command runs, so ``cat ~/x/roster.csv``
+    reads the same file as its absolute form and must get the same scan. Left
+    unexpanded, the operand resolves against the working directory, matches no
+    file, and is allowed without a scan. Unknown variables stay literal, which
+    is the previous behavior. Nothing is executed: no command substitution, no
+    globbing.
+    """
+    if not isinstance(path, str) or not path:
+        return path
+    if "~" not in path and "$" not in path:
+        return path
+    try:
+        return os.path.expanduser(os.path.expandvars(path))
+    except (OSError, ValueError, KeyError):
+        return path
+
+
 def grep_scope(tool_input: dict) -> str:
     """The path Grep searches: its `path`, else the working directory."""
-    return tool_input.get("path") or os.getcwd()
+    return _expand_home_and_vars(tool_input.get("path")) or os.getcwd()
 
 
 class WalkResult:
@@ -671,10 +700,12 @@ def extract_file_paths(tool_name: str, tool_input: dict, _depth: int = 0) -> lis
             except OSError:
                 pass
 
-    # Deduplicate while preserving order
+    # Deduplicate while preserving order. Home-relative and variable forms are
+    # expanded first so they resolve to the file the shell would open.
     seen = set()
     unique_paths = []
     for p in paths:
+        p = _expand_home_and_vars(p)
         if p not in seen:
             seen.add(p)
             unique_paths.append(p)
