@@ -339,6 +339,59 @@ class TestExpansionDoesNotOpenBypasses(ZoneCase):
                       env_extra={"X": "/nonexistent"}), path)
 
 
+class TestEveryReadingIsDecided(ZoneCase):
+    """Second security review, 2026-11-28: hard-deny roots and mixed
+    file/directory Grep scopes must consider every reading of the path."""
+
+    def _hard_deny(self):
+        root = self.home / "protected"
+        root.mkdir()
+        (root / "note.py").write_text("x = 1\n")
+        return {"FERPA_GUARD_HARD_DENY": str(root)}
+
+    def test_hard_deny_root_catches_home_relative_forms(self):
+        env = self._hard_deny()
+        cases = [
+            ("Grep", {"pattern": "x", "path": "~/protected"}),
+            ("Grep", {"pattern": "x", "path": "$HOME/protected",
+                      "output_mode": "content"}),
+            ("Read", {"file_path": "~/protected/note.py"}),
+            ("Bash", {"command": "ls ~/protected"}),
+            ("Bash", {"command": "ls ${HOME}/protected"}),
+        ]
+        for tool, tool_input in cases:
+            with self.subTest(tool=tool, tool_input=tool_input):
+                result, _ = self.hook(tool, tool_input, env_extra=env)
+                self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_hard_deny_root_still_catches_absolute_path(self):
+        env = self._hard_deny()
+        result, _ = self.hook(
+            "Read", {"file_path": str(self.home / "protected/note.py")},
+            env_extra=env)
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_grep_file_reading_does_not_excuse_directory_reading(self):
+        """Literal scope is a clean FILE named `$X`; expanded scope is a
+        directory holding a roster. The directory reading must still be
+        denied."""
+        self.dirty("af-work/inbox/roster.csv")
+        literal = self.home / "$X"
+        literal.write_text("x = 1\n")
+        result, blocks = self.hook(
+            "Grep", {"pattern": "Example", "output_mode": "content",
+                     "path": str(literal)},
+            env_extra={"X": "af-work/inbox"})  # <home>/$X -> <home>/af-work/inbox
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+        self.assertEqual(blocks[-1]["patterns"], ["GREP_SCOPE"])
+
+    def test_grep_clean_file_scope_is_still_allowed(self):
+        path = write_fixture(self.home / "af-work/inbox/supplies.csv", CLEAN_ROWS)
+        self.assert_allowed_unaudited(
+            self.hook("Grep", {"pattern": "pencils", "output_mode": "content",
+                               "path": path}), path)
+
+
 class TestExemptions(ZoneCase):
     """What does and does not switch scanning off for the new paths."""
 

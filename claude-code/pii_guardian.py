@@ -750,14 +750,15 @@ def extract_hard_deny_candidates(tool_name: str, tool_input: dict) -> list[str]:
     candidates are harmless because component-safe root containment remains the
     deciding check.
     """
+    # Every candidate is offered in its literal and its home/variable-expanded
+    # reading (see _path_forms), so `~/protected` is caught as well as the
+    # absolute path. Extra candidates are harmless here: containment decides.
     if tool_name in ("Read", "Edit"):
-        file_path = tool_input.get("file_path", "")
-        return [file_path] if isinstance(file_path, str) and file_path else []
+        return _path_forms(tool_input.get("file_path", ""))
     if tool_name == "Grep":
         # The searched scope, in every output mode; ancestor containment is
         # applied by the caller via path_is_hard_denied(include_ancestors=True).
-        scope = grep_scope(tool_input)
-        return [scope] if isinstance(scope, str) and scope else []
+        return [s for s in grep_scope_forms(tool_input) if isinstance(s, str) and s]
     if tool_name != "Bash":
         return []
 
@@ -779,11 +780,11 @@ def extract_hard_deny_candidates(tool_name: str, tool_input: dict) -> list[str]:
         candidate = token.strip("|&;<>()")
         if not candidate:
             continue
-        candidates.append(candidate)
+        candidates.extend(_path_forms(candidate))
         if "=" in candidate:
             assigned_value = candidate.split("=", 1)[1]
             if assigned_value:
-                candidates.append(assigned_value)
+                candidates.extend(_path_forms(assigned_value))
     return candidates
 
 
@@ -1167,21 +1168,25 @@ def main():
 
     # Content-mode Grep over a directory: deny-and-narrow unless provably
     # safe (spec 2.2). Never expanded into per-file scans.
-    if tool_name == "Grep" and tool_input.get("output_mode") == "content" and not file_paths:
-        # Decide every reading of the scope (literal and expanded). Readings
-        # that name no directory are set aside unless none exists, in which
-        # case the literal is decided as before (a missing scope is denied).
-        # Any non-bypassed reading that is denied denies the search.
+    if tool_name == "Grep" and tool_input.get("output_mode") == "content":
+        # Decide every reading of the scope (literal and expanded), each on
+        # its own. A reading that is a directory gets the directory verdict
+        # even when another reading is a file: one being a scannable file
+        # must not excuse the other. Any non-bypassed directory reading that
+        # is denied denies the search. When no reading is a file or a
+        # directory, the literal is decided as before (a missing scope is
+        # denied). File readings are scanned below like a Read.
         forms = grep_scope_forms(tool_input)
-        existing = []
+        dir_forms = []
         for form in forms:
             try:
                 if os.path.isdir(form):
-                    existing.append(form)
+                    dir_forms.append(form)
             except OSError:
-                existing.append(form)
+                dir_forms.append(form)
+        to_decide = dir_forms if (dir_forms or file_paths) else forms[:1]
         bypassed = None
-        for scope in existing or forms[:1]:
+        for scope in to_decide:
             resolved_scope = str(Path(scope).resolve())
             bypass = _full_bypass_source(resolved_scope, allowlist_sources, path_skip_patterns)
             if bypass is not None:
@@ -1190,9 +1195,10 @@ def main():
             if grep_directory_verdict(scope, tool_input) == "deny":
                 write_audit_event(AUDIT_LOG_PATH, "block", scope, ["GREP_SCOPE"], **policy.as_dict())
                 output_deny(_GREP_SCOPE_REASON)
-        if bypassed is not None:
-            _write_audit_entry(bypassed[0], bypassed[1], bypassed[2], policy)
-        output_allow()
+        if not file_paths:
+            if bypassed is not None:
+                _write_audit_entry(bypassed[0], bypassed[1], bypassed[2], policy)
+            output_allow()
 
     if not file_paths:
         output_allow()
