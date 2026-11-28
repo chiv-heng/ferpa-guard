@@ -283,6 +283,62 @@ class TestHomeRelativePathForms(ZoneCase):
             "unset var")
 
 
+class TestExpansionDoesNotOpenBypasses(ZoneCase):
+    """The hook is not a shell. Where its reading of a path can differ from
+    what the tool or shell actually opens, both readings must be scanned, and
+    the splitter must not be steered into hiding a later command.
+    (Security review of the first version of this change, 2026-11-28.)"""
+
+    def test_quoted_brace_in_parameter_expansion_cannot_hide_a_command(self):
+        """`${x:-'}'}` must not be closed at the quoted brace; that would
+        swallow `; cat roster.csv;` into a phantom quoted string."""
+        path = self.dirty("af-work/inbox/roster.csv")
+        for cmd in (f"""ls ${{x:-'}}'}}; cat {path}; ls "'" """,
+                    f"""ls ${{x:-"}}"}}; cat {path}; ls '"' """,
+                    f"""echo ${{x:-$(echo }})}}; cat {path}"""):
+            with self.subTest(cmd=cmd):
+                self.assert_blocked_on_ssn(
+                    self.hook("Bash", {"command": cmd}), cmd)
+
+    def test_plain_brace_variable_after_another_command_still_blocks(self):
+        self.dirty("af-work/inbox/roster.csv")
+        cmd = "ls ${HOME}; cat ${HOME}/af-work/inbox/roster.csv"
+        self.assert_blocked_on_ssn(self.hook("Bash", {"command": cmd}), cmd)
+
+    def test_literal_dollar_directory_is_scanned_by_read(self):
+        """Read opens the literal path. Expanding it must not replace it."""
+        path = self.dirty("af-work/inbox/$X/roster.csv")
+        self.assert_blocked_on_ssn(
+            self.hook("Read", {"file_path": path},
+                      env_extra={"X": "/nonexistent"}), path)
+
+    def test_literal_dollar_directory_is_scanned_in_single_quotes(self):
+        """Single quotes suppress shell expansion; the literal file is read."""
+        path = self.dirty("af-work/inbox/$X/roster.csv")
+        cmd = f"cat '{path}'"
+        self.assert_blocked_on_ssn(
+            self.hook("Bash", {"command": cmd},
+                      env_extra={"X": "/nonexistent"}), cmd)
+
+    def test_literal_dollar_directory_is_denied_for_grep_scope(self):
+        self.dirty("af-work/inbox/$X/roster.csv")
+        scope = str(self.home / "af-work/inbox/$X")
+        clean = self.home / "clean"
+        clean.mkdir()
+        (clean / "note.py").write_text("x = 1\n")
+        result, blocks = self.hook(
+            "Grep", {"pattern": "Example", "output_mode": "content",
+                     "path": scope}, env_extra={"X": str(clean)})
+        self.assertEqual(result.returncode, 2, msg=result.stderr)
+
+    def test_literal_dollar_file_is_scanned_for_grep_file_scope(self):
+        path = self.dirty("af-work/inbox/$X/roster.csv")
+        self.assert_blocked_on_ssn(
+            self.hook("Grep", {"pattern": "Example", "output_mode": "content",
+                               "path": path},
+                      env_extra={"X": "/nonexistent"}), path)
+
+
 class TestExemptions(ZoneCase):
     """What does and does not switch scanning off for the new paths."""
 
