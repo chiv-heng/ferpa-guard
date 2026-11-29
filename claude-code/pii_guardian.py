@@ -264,6 +264,9 @@ _SHELL_NOOP_TOKENS = {"", "done", "fi", "esac", "then", "else", "do"}
 _ENV_ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=\S*\s*')
 
 
+_PLAIN_BRACE_VAR = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+
 def _split_shell_segments(cmd: str) -> list[str]:
     """Split a shell command line into simple-command segments.
 
@@ -336,6 +339,20 @@ def _split_shell_segments(cmd: str) -> list[str]:
             buf.append("$(")
             i += 2
             continue
+        if c == "$" and nxt == "{" and not subst_depth:
+            # Plain parameter expansion (`${HOME}/x.csv`): keep it whole. The
+            # brace rule below would otherwise split it into `$ HOME /x.csv`
+            # and the operand could never be resolved to the file the shell
+            # opens. ONLY a bare identifier qualifies. Anything richer
+            # (`${x:-'}'}`, nested `$(`, quotes) falls through to the ordinary
+            # quote-aware handling: closing at the first `}` there would let a
+            # quoted brace swallow a following `; cat roster.csv` into a
+            # phantom string and hide it from the scan.
+            m = _PLAIN_BRACE_VAR.match(cmd, i)
+            if m:
+                buf.append(m.group(0))
+                i = m.end()
+                continue
         if subst_depth:
             if c == "(":
                 subst_depth += 1
@@ -549,9 +566,50 @@ _GREP_SCOPE_REASON = (
 )
 
 
+def _expand_home_and_vars(path: str) -> str:
+    """Expand a leading ``~`` and ``$VAR`` / ``${VAR}`` the way the shell would.
+
+    The shell expands these before the command runs, so ``cat ~/x/roster.csv``
+    reads the same file as its absolute form and must get the same scan. Left
+    unexpanded, the operand resolves against the working directory, matches no
+    file, and is allowed without a scan. Unknown variables stay literal, which
+    is the previous behavior. Nothing is executed: no command substitution, no
+    globbing.
+    """
+    if not isinstance(path, str) or not path:
+        return path
+    if "~" not in path and "$" not in path:
+        return path
+    try:
+        return os.path.expanduser(os.path.expandvars(path))
+    except (OSError, ValueError, KeyError):
+        return path
+
+
+def _path_forms(path: str) -> list[str]:
+    """Every reading of a path the hook must cover: literal, then expanded.
+
+    The hook cannot know whether the consumer expands. The shell does not
+    expand inside single quotes, and Read opens its path literally, so a
+    directory actually named ``$X`` is a real target. Replacing the literal
+    with its expansion would leave that file unscanned; scanning only the
+    literal leaves ``~/x.csv`` unscanned. So both are returned and a finding
+    in either blocks. A form that names no file costs nothing.
+    """
+    if not isinstance(path, str) or not path:
+        return []
+    expanded = _expand_home_and_vars(path)
+    return [path] if expanded == path else [path, expanded]
+
+
 def grep_scope(tool_input: dict) -> str:
-    """The path Grep searches: its `path`, else the working directory."""
+    """The path Grep searches, as written: its `path`, else the working directory."""
     return tool_input.get("path") or os.getcwd()
+
+
+def grep_scope_forms(tool_input: dict) -> list[str]:
+    """Literal and expanded readings of the Grep scope (see _path_forms)."""
+    return _path_forms(tool_input.get("path")) or [os.getcwd()]
 
 
 class WalkResult:
@@ -664,20 +722,23 @@ def extract_file_paths(tool_name: str, tool_input: dict, _depth: int = 0) -> lis
         # scope is decided by grep_directory_verdict() in main(), never
         # expanded into per-file scans here.
         if tool_input.get("output_mode") == "content":
-            scope = grep_scope(tool_input)
-            try:
-                if os.path.isfile(scope):
-                    paths.append(scope)
-            except OSError:
-                pass
+            for scope in grep_scope_forms(tool_input):
+                try:
+                    if os.path.isfile(scope):
+                        paths.append(scope)
+                except OSError:
+                    pass
 
-    # Deduplicate while preserving order
+    # Deduplicate while preserving order. Each path contributes its literal
+    # form and, when different, its home/variable-expanded form, so whichever
+    # one the shell or tool actually opens is scanned.
     seen = set()
     unique_paths = []
-    for p in paths:
-        if p not in seen:
-            seen.add(p)
-            unique_paths.append(p)
+    for raw in paths:
+        for p in _path_forms(raw):
+            if p not in seen:
+                seen.add(p)
+                unique_paths.append(p)
     return unique_paths
 
 
@@ -689,14 +750,15 @@ def extract_hard_deny_candidates(tool_name: str, tool_input: dict) -> list[str]:
     candidates are harmless because component-safe root containment remains the
     deciding check.
     """
+    # Every candidate is offered in its literal and its home/variable-expanded
+    # reading (see _path_forms), so `~/protected` is caught as well as the
+    # absolute path. Extra candidates are harmless here: containment decides.
     if tool_name in ("Read", "Edit"):
-        file_path = tool_input.get("file_path", "")
-        return [file_path] if isinstance(file_path, str) and file_path else []
+        return _path_forms(tool_input.get("file_path", ""))
     if tool_name == "Grep":
         # The searched scope, in every output mode; ancestor containment is
         # applied by the caller via path_is_hard_denied(include_ancestors=True).
-        scope = grep_scope(tool_input)
-        return [scope] if isinstance(scope, str) and scope else []
+        return [s for s in grep_scope_forms(tool_input) if isinstance(s, str) and s]
     if tool_name != "Bash":
         return []
 
@@ -718,11 +780,11 @@ def extract_hard_deny_candidates(tool_name: str, tool_input: dict) -> list[str]:
         candidate = token.strip("|&;<>()")
         if not candidate:
             continue
-        candidates.append(candidate)
+        candidates.extend(_path_forms(candidate))
         if "=" in candidate:
             assigned_value = candidate.split("=", 1)[1]
             if assigned_value:
-                candidates.append(assigned_value)
+                candidates.extend(_path_forms(assigned_value))
     return candidates
 
 
@@ -1106,17 +1168,37 @@ def main():
 
     # Content-mode Grep over a directory: deny-and-narrow unless provably
     # safe (spec 2.2). Never expanded into per-file scans.
-    if tool_name == "Grep" and tool_input.get("output_mode") == "content" and not file_paths:
-        scope = grep_scope(tool_input)
-        resolved_scope = str(Path(scope).resolve())
-        bypass = _full_bypass_source(resolved_scope, allowlist_sources, path_skip_patterns)
-        if bypass is not None:
-            _write_audit_entry(scope, resolved_scope, bypass, policy)
+    if tool_name == "Grep" and tool_input.get("output_mode") == "content":
+        # Decide every reading of the scope (literal and expanded), each on
+        # its own. A reading that is a directory gets the directory verdict
+        # even when another reading is a file: one being a scannable file
+        # must not excuse the other. Any non-bypassed directory reading that
+        # is denied denies the search. When no reading is a file or a
+        # directory, the literal is decided as before (a missing scope is
+        # denied). File readings are scanned below like a Read.
+        forms = grep_scope_forms(tool_input)
+        dir_forms = []
+        for form in forms:
+            try:
+                if os.path.isdir(form):
+                    dir_forms.append(form)
+            except OSError:
+                dir_forms.append(form)
+        to_decide = dir_forms if (dir_forms or file_paths) else forms[:1]
+        bypassed = None
+        for scope in to_decide:
+            resolved_scope = str(Path(scope).resolve())
+            bypass = _full_bypass_source(resolved_scope, allowlist_sources, path_skip_patterns)
+            if bypass is not None:
+                bypassed = bypassed or (scope, resolved_scope, bypass)
+                continue
+            if grep_directory_verdict(scope, tool_input) == "deny":
+                write_audit_event(AUDIT_LOG_PATH, "block", scope, ["GREP_SCOPE"], **policy.as_dict())
+                output_deny(_GREP_SCOPE_REASON)
+        if not file_paths:
+            if bypassed is not None:
+                _write_audit_entry(bypassed[0], bypassed[1], bypassed[2], policy)
             output_allow()
-        if grep_directory_verdict(scope, tool_input) == "deny":
-            write_audit_event(AUDIT_LOG_PATH, "block", scope, ["GREP_SCOPE"], **policy.as_dict())
-            output_deny(_GREP_SCOPE_REASON)
-        output_allow()
 
     if not file_paths:
         output_allow()
